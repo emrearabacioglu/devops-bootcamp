@@ -8,7 +8,8 @@ containerPort: 8080
 servicePort: 8080
 configName: db-config
 configData:
-  DB_SERVER: mysql-primary.default
+  # The RDS instance (terraform output rds_endpoint).
+  DB_SERVER: dev-myapp-db.crco8ageeqwo.eu-central-1.rds.amazonaws.com
 # DB_USER, DB_PWD and DB_NAME come from AWS Secrets Manager (dev/myapp/db)
 # through the ExternalSecret in ../secrets/, not from this file.
 existingSecret: db-secret
