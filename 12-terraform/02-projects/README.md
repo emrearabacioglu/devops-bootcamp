@@ -1,12 +1,12 @@
 # EKS environments with Terraform: Jenkins pipelines, and GitHub Actions with Argo CD
 
-**Technologies:** Terraform, AWS (VPC, EKS, Fargate, EBS, IAM, S3, ECR, Secrets Manager), Helm, Helmfile, Kubernetes, Cluster Autoscaler, Jenkins, GitHub Actions, OIDC, Argo CD, External Secrets Operator, Claude, Docker, Gradle, Java, MySQL, Flyway, Minikube
+**Technologies:** Terraform, AWS (VPC, EKS, Fargate, EBS, RDS, IAM, S3, ECR, Secrets Manager), Helm, Helmfile, Kubernetes, Cluster Autoscaler, Jenkins, GitHub Actions, OIDC, Argo CD, External Secrets Operator, Claude, Docker, Gradle, Java, MySQL, Flyway, Minikube
 
 One Terraform project creates the VPC, the EKS cluster with a node group and a Fargate profile, the EBS CSI driver, the Cluster Autoscaler and MySQL. The same code creates separate `dev`, `test` and `staging` environments, each with its own state in S3. Two Jenkins pipelines split the work the way a platform team and an app team would: one manages the infrastructure with Terraform, the other builds the Java app and deploys it into the cluster.
 
 The project has a second version of the same delivery, next to the Jenkins one: [GitHub Actions with OIDC, Argo CD and a Claude plan review](#github-actions-and-argo-cd-version).
 
-A third part adds [schema migrations that run before a release](#schema-migrations-before-a-release-flyway-argo-cd-presync-hook), tried on a local cluster.
+A third part adds [schema migrations that run before a release](#schema-migrations-before-a-release-flyway-argo-cd-presync-hook), tried on a local cluster and then on EKS with MySQL on Amazon RDS.
 
 ## How it works
 
@@ -152,7 +152,7 @@ Argo CD (in the cluster) <── watches app/gitops/envs/<env>/ on main ──�
 - **The approved plan is the applied plan.** The plan job uploads the binary `tfplan`, the apply job downloads it and runs `terraform apply tfplan`. The provider lock file is committed, so both jobs use the same provider versions. The binary plan can contain the MySQL password, so the artifact is kept for 1 day.
 - **The plan role can read the cluster, not change it.** Refreshing the Helm releases needs the cluster, so the plan role gets an EKS access entry with `AmazonEKSAdminViewPolicy` (the View policy can't read Secrets, where Helm keeps its releases). The apply role gets `AmazonEKSClusterAdminPolicy` through its own access entry.
 - **Cluster admin is named, not taken from the caller.** The EKS module makes "whoever runs Terraform" the cluster admin, and it decides that at plan time. Here the plan and the apply run as different roles, so the read-only plan role would have become cluster admin and the apply role would have had no access to the cluster. With `gitops_enabled` the module's creator entry is off and the apply role is named in `access_entries` and as the KMS key administrator. The Claude review found this on the first PR, before anything was applied.
-- **Clean up inside the cluster before destroy.** Terraform removes the Helm releases in parallel. In the first destroy, External Secrets was removed while an `ExternalSecret` still existed, its finalizer blocked the uninstall, and the run stopped halfway. The MySQL volumes also outlived the EBS CSI driver's IAM policy, so they couldn't be detached. I fixed both by hand (see Result). The destroy now first deletes Argo CD's apps, the `my-app` namespace and the MySQL volumes while those controllers still run. This step uses the same commands as the manual fix, but it hasn't run in a full destroy yet.
+- **Clean up inside the cluster before destroy.** Terraform removes the Helm releases in parallel. In the first destroy, External Secrets was removed while an `ExternalSecret` still existed, its finalizer blocked the uninstall, and the run stopped halfway. The MySQL volumes also outlived the EBS CSI driver's IAM policy, so they couldn't be detached. I fixed both by hand (see Result). The destroy now first deletes Argo CD's apps, the `my-app` namespace and the MySQL volumes while those controllers still run. This step uses the same commands as the manual fix. It ran in a full destroy for the first time on 2026-12-28: one run, `90 destroyed`, no volume left behind.
 - **CI has no access to the cluster.** The app workflow only pushes an image and a commit. Argo CD pulls the change. What runs in the cluster is always what is in Git, and `selfHeal` reverts manual changes.
 - **App of apps per environment.** Terraform installs Argo CD and one root Application that points to `app/gitops/envs/<env>/`. Adding an app to an environment means adding a manifest there, not changing Terraform.
 - **Charts reused, values per environment.** The Argo CD Applications use the existing charts in `app/helm/charts` with a second source (`ref: values`) for the environment's values file. Promoting a version to `test` or `staging` is a change to that environment's `appVersion`.
@@ -276,9 +276,9 @@ java-app-deployment-8589f7cfc8-n78ml   1/1     Running   0          3m26s
 
 ## Schema migrations before a release (Flyway, Argo CD PreSync hook)
 
-A release that changes the database as well as the application. The schema changes are numbered SQL files in Git. Flyway runs them in a Job that Argo CD starts before it applies the new version, so the application is never released onto a database that isn't ready. I ran it on a local Minikube cluster, broke it on purpose, repaired it and rolled the application back. It has not run on EKS or against RDS yet.
+A release that changes the database as well as the application. The schema changes are numbered SQL files in Git. Flyway runs them in a Job that Argo CD starts before it applies the new version, so the application is never released onto a database that isn't ready. I ran it on a local Minikube cluster first: broke it on purpose, repaired it and rolled the application back. Then I ran it in the `dev` environment on EKS, with the migrations image in ECR and the database on Amazon RDS instead of in the cluster.
 
-Like the GitHub Actions version, it changes nothing for the others: the Job is behind `migrations.enabled`, which is `false` by default, so the chart renders exactly as before for Helmfile and for the `dev`, `test` and `staging` environments.
+Like the GitHub Actions version, it changes nothing for the others: the Job is behind `migrations.enabled`, which is `false` by default, so the chart renders exactly as before for Helmfile and for `test` and `staging`. The RDS instance is behind `rds_enabled` in the Terraform project, off by default and on for `dev` only.
 
 ### How it works
 
@@ -286,9 +286,9 @@ Like the GitHub Actions version, it changes nothing for the others: the Job is b
 app/migrations/sql/V2__*.sql, V3__*.sql, ...
         │  docker build (FROM flyway/flyway, COPY sql)
         ▼
-image java-app-migrations:<highest version>
+image java-app-migrations:<highest version>     Minikube: built in the cluster | EKS: pushed to ECR
         │
-commit: migrations.version and the app change in envs/local/values/java-app.yaml
+commit: migrations.version and the app change in envs/<env>/values/java-app.yaml
         │
         ▼
 Argo CD sync
@@ -297,7 +297,7 @@ Argo CD sync
   │             └ succeeds ──┐
   └ Sync      ConfigMap, Service, Deployment  <──┘
 
-MySQL
+MySQL                        Minikube: Bitnami chart | EKS: Amazon RDS (terraform/rds.tf)
   ├ team_members             the application's table
   └ flyway_schema_history    which file ran, when, and whether it succeeded
 ```
@@ -309,6 +309,9 @@ MySQL
 | `app/helm/charts/java-app/templates/db-migrate-job.yaml` | The Job, with `argocd.argoproj.io/hook: PreSync`. Only rendered when `migrations.enabled` is true. Reads the database user, password and name from the same Secret as the application. |
 | `app/helm/charts/java-app/values.yaml` | New `migrations` block: `enabled`, `image`, `version`. Off by default. |
 | `app/gitops/envs/local/` | The Argo CD Application and the values file for a local cluster. It follows the branch named in `targetRevision`, not `main`. |
+| `app/gitops/envs/dev/values/java-app.yaml` | On EKS: `DB_SERVER` is the RDS endpoint (`terraform output rds_endpoint`), and the `migrations` block names the image in ECR. |
+| `terraform/rds.tf` | The RDS instance (MySQL 8.4, `db.t4g.micro`, encrypted, in the private subnets), its subnet group, and a security group that lets in port 3306 from the cluster's security group only. Behind `rds_enabled`. |
+| `terraform/mysql.tf`, `terraform/gitops.tf` | With `rds_enabled` the MySQL chart is not installed, and the DB secret in Secrets Manager gets the RDS user and database name. |
 
 ### Decisions
 
@@ -320,20 +323,37 @@ MySQL
 - **`backoffLimit: 0`.** A failed migration is not tried again by the Job. Somebody has to look at the database first.
 - **No password in Git.** The Job reads `DB_USER`, `DB_PWD` and `DB_NAME` from the `db-secret` Secret, as the application does. On the local cluster I create that Secret by hand.
 - **`hook-delete-policy: BeforeHookCreation`.** The Job of the last sync stays until the next one starts, so its log can still be read.
+- **The database is reachable from the cluster only.** The RDS instance is in the private subnets and not publicly accessible. Its security group has one rule: port 3306 from the cluster's primary security group. The Fargate pods of `my-app` and the nodes both carry that group, so the application, the migration Job and a client pod for checks get in, and nothing else does.
+- **RDS is a switch, like GitOps.** `rds_enabled` is off by default and only counts together with `gitops_enabled`. With it on, the MySQL chart is not installed: one database, not two. `test`, `staging` and the Jenkins version are unchanged.
+- **The endpoint is in Git, the password is not.** The host name of the instance is a Terraform output and goes into the environment's values file. User, password and database name stay in Secrets Manager and reach the pods through External Secrets, as before. RDS allows no hyphen in a database name, so there it is `myappdb`, with the master user `admin`.
+- **The application runs once before the migrations are switched on.** The application creates `team_members` at start-up, and the PreSync Job runs before the application. On an empty database `V2` would try to alter a table that isn't there yet (I did not try it). So the first release onto the new database has `migrations.enabled` off, and the next one turns it on. A `V1` file that creates the table would remove this order; I kept the baseline.
+- **A snapshot before each release with a migration.** Flyway's free edition has no undo, and dropping a column loses what was written into it. The way back for the database is a snapshot, taken by hand and named after the version it comes before. Restoring one creates a new instance with a new address, so it is the last resort. Terraform doesn't know these snapshots: `skip_final_snapshot` lets a destroy run through, and I delete the manual ones by hand.
 
-Two things I did not expect:
+Four things I did not expect:
 
 - **A change to the hook alone starts no sync.** Hooks are not part of what Argo CD compares. My first push only added the Job, the application stayed `Synced` and nothing ran until I started a sync by hand. A real release also changes the application, so this does not come up there.
 - **Argo CD retries a failed sync by itself.** After the failed migration it started the Job again and again. Flyway refused each time, which is right. But once I had repaired the history, the next retry would have run the broken file again. The order has to be: stop the release first (stop the sync or revert the commit), then repair the database.
+- **RDS checks the password when it creates the instance, not at plan time.** The plan was fine and the review found nothing. The apply created the whole environment and then failed on the last resource, because the password in `MYSQL_ROOT_PASSWORD` was shorter than 8 characters. A rule like this has to be known before the apply.
+- **A changed password reaches the pods late.** I set a new password and applied again. Secrets Manager had it at once, but External Secrets refreshes every hour, so the Secret in the cluster still held the old one and the application crashed on its login. Forcing a refresh and starting new pods fixed it (see Testing).
 
 ### Requirements
+
+On Minikube:
 
 - Minikube, `kubectl`, Helm, Docker
 - Argo CD in the cluster, namespace `argocd`
 - MySQL in the namespace `default` (I used the Bitnami chart, `architecture=standalone`, database `my-app-db`)
 - The Secret `db-secret` in `my-app` with `DB_USER`, `DB_PWD` and `DB_NAME`
 
+On EKS:
+
+- Everything from the [GitHub Actions and Argo CD version](#requirements-1)
+- A second ECR repository, `java-app-migrations`
+- `MYSQL_ROOT_PASSWORD` with 8 to 41 characters and without `/`, `"`, `@` or spaces: it becomes the RDS master password
+
 ### Usage
+
+On Minikube:
 
 1. Build the migrations image inside the cluster. The tag is the highest version in `sql/`:
 
@@ -364,9 +384,52 @@ kubectl -n my-app run flyway-repair --rm -i --restart=Never --image=java-app-mig
   --env=FLYWAY_USER=root --env=FLYWAY_PASSWORD=<password> -- repair
 ```
 
+On EKS, with the database on RDS:
+
+1. Push the migrations image to its own ECR repository (created once):
+
+```bash
+aws ecr create-repository --repository-name java-app-migrations --region eu-central-1
+aws ecr get-login-password --region eu-central-1 | docker login --username AWS --password-stdin <account>.dkr.ecr.eu-central-1.amazonaws.com
+docker build -t <account>.dkr.ecr.eu-central-1.amazonaws.com/java-app-migrations:5 12-terraform/02-projects/app/migrations
+docker push <account>.dkr.ecr.eu-central-1.amazonaws.com/java-app-migrations:5
+```
+
+2. Set `rds_enabled = true` in `terraform/environments/<env>.tfvars`, open a PR for the plan and the review, merge it and run `terraform-eks` with `action=apply`.
+3. Put the `rds_endpoint` output into `configData.DB_SERVER` of `app/gitops/envs/<env>/values/java-app.yaml` and run `java-app-gitops`. The application starts against RDS and creates its table.
+4. Before a release with a migration, take a snapshot and wait for it:
+
+```bash
+aws rds create-db-snapshot --db-instance-identifier dev-myapp-db \
+  --db-snapshot-identifier dev-myapp-db-before-v5 --region eu-central-1
+aws rds wait db-snapshot-available --db-snapshot-identifier dev-myapp-db-before-v5 --region eu-central-1
+```
+
+5. Release: `migrations.enabled: true`, the ECR image and `migrations.version` in the same values file, together with the application change, through a PR to `main`.
+6. Read the schema history from inside the cluster (the instance has no public address):
+
+```bash
+kubectl -n default run db-check --restart=Never --image=mysql:8.4 \
+  --env=DB_PWD="$(kubectl -n my-app get secret db-secret -o jsonpath='{.data.DB_PWD}' | base64 -d)" -- \
+  sh -c 'mysql -h <rds endpoint> -u admin -p"$DB_PWD" myappdb -t -e "SELECT version, description, success FROM flyway_schema_history;"'
+kubectl -n default logs db-check
+kubectl -n default delete pod db-check
+```
+
+7. After a password change, don't wait for the hourly refresh of External Secrets:
+
+```bash
+kubectl -n my-app annotate externalsecret db-secret force-sync=$(date +%s) --overwrite
+kubectl -n my-app delete pod -l app=java-app
+```
+
+8. After the destroy, delete the manual snapshots: `aws rds delete-db-snapshot --db-snapshot-identifier <name>`.
+
 ### Testing
 
-All on Minikube, on 2026-12-28. The output is from those runs.
+On Minikube first, then on EKS, both on 2026-12-28. The output is from those runs.
+
+#### On Minikube
 
 **1. The first migration, on a database that already had a table.** `V2` adds the column `member_email`. Flyway created its history table, took the existing schema as version 1 and applied version 2. The application pod was not restarted.
 
@@ -482,8 +545,170 @@ $ curl -s localhost:8081/get-data
 [{"name":"Sarah","role":"Full stack developer"},{"name":"Bobby","role":"React developer"},{"name":"Ari","role":"Java developer"},{"name":"Andrea","role":"DevOps engineer"},{"name":"Bruno","role":"IT operations"}]
 ```
 
+#### On EKS, with the database on RDS
+
+In the `dev` environment of the GitHub Actions and Argo CD version. The application pods run on Fargate, the database is a MySQL 8.4 instance on Amazon RDS.
+
+**7. The environment with RDS.** The plan on the PR had the four RDS resources among `Plan: 91 to add, 0 to change, 0 to destroy.` Claude's summary rated it MEDIUM for the public EKS endpoint and the cost, and confirmed for RDS: not publicly accessible, encrypted, port 3306 from the cluster security group only. The review job itself failed first: the plan text had grown to 2,578 lines and Claude used up its 6 turns reading it, so I raised `--max-turns` to 15.
+
+The first apply created everything but the database:
+
+```
+Error: creating RDS DB Instance (dev-myapp-db): operation error RDS: CreateDBInstance, https response error StatusCode: 400, ... api error InvalidParameterValue: The parameter MasterUserPassword is not a valid password because it is shorter than 8 characters.
+```
+
+I set a longer password in the repository secret and, in the same PR, stopped installing the MySQL chart when RDS is on. The second run:
+
+```
+Apply complete! Resources: 2 added, 0 changed, 2 destroyed.
+
+Outputs:
+cluster_endpoint = "https://8BB762D886B8E985752AB4B636C29A8F.gr7.eu-central-1.eks.amazonaws.com"
+cluster_name = "dev-myapp-eks-cluster"
+rds_endpoint = "dev-myapp-db.crco8ageeqwo.eu-central-1.rds.amazonaws.com"
+
+$ aws rds describe-db-instances --db-instance-identifier dev-myapp-db --region eu-central-1 \
+    --query "DBInstances[0].[DBInstanceStatus,EngineVersion,PubliclyAccessible]" --output text
+available       8.4.13  False
+```
+
+**8. The application against RDS, and a stale password.** I pointed `DB_SERVER` at the endpoint and ran `java-app-gitops`, which pushed `java-app:1.4.0-2`. The three pods went into `Error` and restarted again and again. The Secret in the cluster still held the first password (7 characters): External Secrets had read it at 13:31 UTC, Secrets Manager got the new one at 13:40 UTC, and the next refresh was an hour away. After a forced refresh and new pods:
+
+```
+$ kubectl -n my-app annotate externalsecret db-secret force-sync=$(date +%s) --overwrite
+$ kubectl -n my-app get secret db-secret -o jsonpath='{.data.DB_PWD}' | base64 -d | wc -c
+32
+$ kubectl -n my-app delete pod -l app=java-app
+$ kubectl get pods -n my-app -w
+...
+java-app-deployment-84bcd7ddb-fn7lb   1/1     Running             0          44s
+java-app-deployment-84bcd7ddb-72bng   1/1     Running             0          45s
+java-app-deployment-84bcd7ddb-wdccj   1/1     Running             0          52s
+
+$ curl -s localhost:8081/get-data
+[{"name":"Sarah","role":"Full stack developer"},{"name":"Bobby","role":"React developer"},{"name":"Ari","role":"Java developer"},{"name":"Andrea","role":"DevOps engineer"},{"name":"Bruno","role":"IT operations"}]
+```
+
+The application had created `team_members` on RDS and filled it. Flyway was not involved yet.
+
+**9. The first release with migrations on RDS.** After the snapshot `dev-myapp-db-before-v4`, one PR turned `migrations` on with the image `java-app-migrations:4` from ECR and set the replicas from three to two. The Job started on Fargate, finished, and only then a pod was removed:
+
+```
+$ kubectl get pods -n my-app -w
+...
+java-app-db-migrate-tth7r             1/1     Running             0          45s
+java-app-db-migrate-tth7r             0/1     Completed           0          50s
+...
+java-app-deployment-84bcd7ddb-wdccj   1/1     Terminating         0          13m
+
+$ kubectl -n my-app logs job/java-app-db-migrate
+Flyway OSS Edition 13.15.0 by Redgate
+...
+Database: jdbc:mysql:******** (MySQL 8.4)
+Schema history table `myappdb`.`flyway_schema_history` does not exist yet
+Successfully validated 3 migrations (execution time 00:00.097s)
+Creating Schema History table `myappdb`.`flyway_schema_history` with baseline ...
+Successfully baselined schema with version: 1
+Current version of schema `myappdb`: 1
+Migrating schema `myappdb` to version "2 - add member email"
+Migrating schema `myappdb` to version "3 - add start date"
+Migrating schema `myappdb` to version "4 - add email index"
+Successfully applied 3 migrations to schema `myappdb`, now at version v4 (execution time 00:00.089s)
+```
+
+The same as on Minikube: the table the application had made became version 1, and the three files ran on top of it. Read from a client pod in the cluster:
+
+```
++---------+-----------------------+---------+
+| version | description           | success |
++---------+-----------------------+---------+
+| 1       | << Flyway Baseline >> |       1 |
+| 2       | add member email      |       1 |
+| 3       | add start date        |       1 |
+| 4       | add email index       |       1 |
++---------+-----------------------+---------+
++-------------------+--------------+------+-----+---------+----------------+
+| Field             | Type         | Null | Key | Default | Extra          |
++-------------------+--------------+------+-----+---------+----------------+
+| member_id         | int          | NO   | PRI | NULL    | auto_increment |
+| member_name       | varchar(255) | YES  |     | NULL    |                |
+| member_role       | varchar(255) | YES  |     | NULL    |                |
+| member_projects   | varchar(255) | YES  |     | NULL    |                |
+| member_email      | varchar(255) | YES  | MUL | NULL    |                |
+| member_start_date | date         | YES  |     | NULL    |                |
++-------------------+--------------+------+-----+---------+----------------+
+```
+
+**10. One more migration, on a database Flyway already manages.** The everyday case. I took the snapshot `dev-myapp-db-before-v5`, added `V5__add_member_location.sql`, pushed the image with the tag `5`, and released it together with a third replica:
+
+```
+$ aws rds describe-db-snapshots --db-instance-identifier dev-myapp-db --snapshot-type manual --region eu-central-1 \
+    --query "DBSnapshots[].[DBSnapshotIdentifier,Status,SnapshotCreateTime]" --output text
+dev-myapp-db-before-v4	available	2026-12-28T14:05:36.813000+00:00
+dev-myapp-db-before-v5	available	2026-12-28T14:23:36.042000+00:00
+
+$ kubectl -n my-app logs job/java-app-db-migrate
+Flyway OSS Edition 13.15.0 by Redgate
+Database: jdbc:mysql:******** (MySQL 8.4)
+Successfully validated 5 migrations (execution time 00:00.117s)
+Current version of schema `myappdb`: 4
+Migrating schema `myappdb` to version "5 - add member location"
+Successfully applied 1 migration to schema `myappdb`, now at version v5 (execution time 00:00.102s)
+
+$ kubectl get pods -n my-app
+NAME                                  READY   STATUS      RESTARTS   AGE
+java-app-db-migrate-mjhlj             0/1     Completed   0          3m49s
+java-app-deployment-84bcd7ddb-72bng   1/1     Running     0          30m
+java-app-deployment-84bcd7ddb-fn7lb   1/1     Running     0          30m
+java-app-deployment-84bcd7ddb-rrqdw   1/1     Running     0          2m53s
+```
+
+The history shows the two releases by their times, and the new column is in the table:
+
+```
++---------+-----------------------+---------+---------------------+
+| version | description           | success | installed_on        |
++---------+-----------------------+---------+---------------------+
+| 1       | << Flyway Baseline >> |       1 | 2026-12-28 14:15:39 |
+| 2       | add member email      |       1 | 2026-12-28 14:15:39 |
+| 3       | add start date        |       1 | 2026-12-28 14:15:40 |
+| 4       | add email index       |       1 | 2026-12-28 14:15:40 |
+| 5       | add member location   |       1 | 2026-12-28 14:29:30 |
++---------+-----------------------+---------+---------------------+
++-------------------+--------------+------+-----+---------+----------------+
+| Field             | Type         | Null | Key | Default | Extra          |
++-------------------+--------------+------+-----+---------+----------------+
+| member_id         | int          | NO   | PRI | NULL    | auto_increment |
+| member_name       | varchar(255) | YES  |     | NULL    |                |
+| member_role       | varchar(255) | YES  |     | NULL    |                |
+| member_projects   | varchar(255) | YES  |     | NULL    |                |
+| member_email      | varchar(255) | YES  | MUL | NULL    |                |
+| member_start_date | date         | YES  |     | NULL    |                |
+| member_location   | varchar(255) | YES  |     | NULL    |                |
++-------------------+--------------+------+-----+---------+----------------+
+```
+
+The application, which knows none of the three new columns, still answered:
+
+```
+$ curl -s localhost:8093/get-data
+[{"name":"Sarah","role":"Full stack developer"},{"name":"Bobby","role":"React developer"},{"name":"Ari","role":"Java developer"},{"name":"Andrea","role":"DevOps engineer"},{"name":"Bruno","role":"IT operations"}]
+```
+
 ### Result
 
 On Minikube the whole path works: a migration before the release, a failed migration that stops the release while the old version keeps serving, the repair, and an application rollback that leaves the schema in place. The same pod (`java-app-deployment-56b6f86c59-jn5kw`) served through all of it, 74 minutes without a restart.
 
-Not done yet: the same on EKS, with the migrations image in ECR and the database on Amazon RDS instead of in the cluster.
+On EKS the same Job ran twice against MySQL on Amazon RDS, from an image in ECR, as a PreSync hook on Fargate: first on a database that had a table and no history (baseline, then versions 2 to 4), then one new migration on top (version 5), each after a snapshot. Both times the application changed only after the Job had finished, and it kept answering.
+
+**Destroy.** One run of `terraform-eks` with `action=destroy` removed the environment, the RDS instance included. The cleanup step found three volumes that the MySQL chart of the first apply had left behind, and deleted them before Terraform started:
+
+```
+All MySQL volumes deleted.
+...
+Apply complete! Resources: 0 added, 0 changed, 90 destroyed.
+```
+
+The leftovers check afterwards found no EKS cluster, running instance, EBS volume, NAT gateway, Elastic IP, load balancer, VPC, RDS instance, automated backup, DB subnet group, log group or Secrets Manager secret. The cluster's KMS key was `PendingDeletion`. What was left of the database were the two manual snapshots, which Terraform doesn't know; I deleted them with `aws rds delete-db-snapshot`.
+
+
