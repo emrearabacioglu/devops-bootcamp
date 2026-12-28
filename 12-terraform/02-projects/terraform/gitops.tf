@@ -22,9 +22,9 @@ resource "aws_secretsmanager_secret_version" "db" {
   count     = local.gitops
   secret_id = aws_secretsmanager_secret.db[0].id
   secret_string = jsonencode({
-    DB_USER = "root"
+    DB_USER = local.db_user
     DB_PWD  = var.mysql_root_password
-    DB_NAME = "my-app-db"
+    DB_NAME = local.db_name
   })
 }
 

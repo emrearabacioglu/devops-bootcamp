@@ -1,10 +1,12 @@
 # EKS environments with Terraform: Jenkins pipelines, and GitHub Actions with Argo CD
 
-**Technologies:** Terraform, AWS (VPC, EKS, Fargate, EBS, IAM, S3, ECR, Secrets Manager), Helm, Helmfile, Kubernetes, Cluster Autoscaler, Jenkins, GitHub Actions, OIDC, Argo CD, External Secrets Operator, Claude, Docker, Gradle, Java, MySQL
+**Technologies:** Terraform, AWS (VPC, EKS, Fargate, EBS, IAM, S3, ECR, Secrets Manager), Helm, Helmfile, Kubernetes, Cluster Autoscaler, Jenkins, GitHub Actions, OIDC, Argo CD, External Secrets Operator, Claude, Docker, Gradle, Java, MySQL, Flyway, Minikube
 
 One Terraform project creates the VPC, the EKS cluster with a node group and a Fargate profile, the EBS CSI driver, the Cluster Autoscaler and MySQL. The same code creates separate `dev`, `test` and `staging` environments, each with its own state in S3. Two Jenkins pipelines split the work the way a platform team and an app team would: one manages the infrastructure with Terraform, the other builds the Java app and deploys it into the cluster.
 
 The project has a second version of the same delivery, next to the Jenkins one: [GitHub Actions with OIDC, Argo CD and a Claude plan review](#github-actions-and-argo-cd-version).
+
+A third part adds [schema migrations that run before a release](#schema-migrations-before-a-release-flyway-argo-cd-presync-hook), tried on a local cluster.
 
 ## How it works
 
@@ -270,3 +272,218 @@ java-app-deployment-8589f7cfc8-n78ml   1/1     Running   0          3m26s
 **Destroy.** The first destroy run stopped after 30 resources: `Unable to uninstall Helm release external-secrets: ... context deadline exceeded`. The `db-secret` ExternalSecret still had its finalizer and the controller was already gone, so its CRD stayed in `Terminating`. I removed the finalizer, deleted the apps Argo CD had left and the MySQL PVCs. The volumes stayed attached: `failed to detach ... context deadline exceeded`, because the EBS CSI driver's IAM policy had been deleted in the first run. A second destroy run removed the remaining 56 resources. When the nodes were gone, the three 8 GiB volumes were `available` and I deleted them with `aws ec2 delete-volume`. That's why the destroy now has the cleanup step.
 
 **Leftovers check after the destroy.** No EKS cluster, EC2 instance, EBS volume, NAT gateway, Elastic IP, load balancer, VPC, CloudWatch log group or Secrets Manager secret was left. The cluster's KMS key was `PendingDeletion`, which I shortened to 7 days. The check also found a second `PendingDeletion` key from an earlier run of this project, deleted on its own a few days later.
+
+
+## Schema migrations before a release (Flyway, Argo CD PreSync hook)
+
+A release that changes the database as well as the application. The schema changes are numbered SQL files in Git. Flyway runs them in a Job that Argo CD starts before it applies the new version, so the application is never released onto a database that isn't ready. I ran it on a local Minikube cluster, broke it on purpose, repaired it and rolled the application back. It has not run on EKS or against RDS yet.
+
+Like the GitHub Actions version, it changes nothing for the others: the Job is behind `migrations.enabled`, which is `false` by default, so the chart renders exactly as before for Helmfile and for the `dev`, `test` and `staging` environments.
+
+### How it works
+
+```
+app/migrations/sql/V2__*.sql, V3__*.sql, ...
+        │  docker build (FROM flyway/flyway, COPY sql)
+        ▼
+image java-app-migrations:<highest version>
+        │
+commit: migrations.version and the app change in envs/local/values/java-app.yaml
+        │
+        ▼
+Argo CD sync
+  ├ PreSync   Job java-app-db-migrate   flyway -baselineOnMigrate=true migrate
+  │             ├ fails    ──> the sync stops, Deployment untouched, the old pods keep serving
+  │             └ succeeds ──┐
+  └ Sync      ConfigMap, Service, Deployment  <──┘
+
+MySQL
+  ├ team_members             the application's table
+  └ flyway_schema_history    which file ran, when, and whether it succeeded
+```
+
+| File | What it does |
+|---|---|
+| `app/migrations/sql/` | The migrations. `V<number>__<description>.sql`, one change per file. Flyway runs each one once, in order. |
+| `app/migrations/Dockerfile` | Flyway `13.15.0` with the `sql` folder copied in, and `FLYWAY_LOCATIONS` pointing at it. |
+| `app/helm/charts/java-app/templates/db-migrate-job.yaml` | The Job, with `argocd.argoproj.io/hook: PreSync`. Only rendered when `migrations.enabled` is true. Reads the database user, password and name from the same Secret as the application. |
+| `app/helm/charts/java-app/values.yaml` | New `migrations` block: `enabled`, `image`, `version`. Off by default. |
+| `app/gitops/envs/local/` | The Argo CD Application and the values file for a local cluster. It follows the branch named in `targetRevision`, not `main`. |
+
+### Decisions
+
+- **The migration runs before the release, not inside the application.** A PreSync hook has to finish before Argo CD applies anything else. If the Job fails, the sync fails and the old version keeps running on the old schema.
+- **The migrations have their own image.** The files have to exist before the sync starts. A ConfigMap in the same application would be applied only after the PreSync phase, so the Job would not find them. The image tag is the highest migration version in it.
+- **A baseline instead of a V1 file.** The application creates `team_members` itself at start-up, so the database was not empty and had no history. `-baselineOnMigrate=true` marks what is there as version 1 and runs only the files above it.
+- **One change per file.** MySQL commits every statement that changes a table at once. A file with two statements that fails on the second leaves the first one in place, and the database is half migrated. With one statement per file there is nothing half done. I learned this by doing it wrong first (see Testing).
+- **New columns can be empty.** The migrations only add things the running version can ignore (`NULL` columns, an index). That is what makes it safe to roll the application back and leave the schema where it is.
+- **`backoffLimit: 0`.** A failed migration is not tried again by the Job. Somebody has to look at the database first.
+- **No password in Git.** The Job reads `DB_USER`, `DB_PWD` and `DB_NAME` from the `db-secret` Secret, as the application does. On the local cluster I create that Secret by hand.
+- **`hook-delete-policy: BeforeHookCreation`.** The Job of the last sync stays until the next one starts, so its log can still be read.
+
+Two things I did not expect:
+
+- **A change to the hook alone starts no sync.** Hooks are not part of what Argo CD compares. My first push only added the Job, the application stayed `Synced` and nothing ran until I started a sync by hand. A real release also changes the application, so this does not come up there.
+- **Argo CD retries a failed sync by itself.** After the failed migration it started the Job again and again. Flyway refused each time, which is right. But once I had repaired the history, the next retry would have run the broken file again. The order has to be: stop the release first (stop the sync or revert the commit), then repair the database.
+
+### Requirements
+
+- Minikube, `kubectl`, Helm, Docker
+- Argo CD in the cluster, namespace `argocd`
+- MySQL in the namespace `default` (I used the Bitnami chart, `architecture=standalone`, database `my-app-db`)
+- The Secret `db-secret` in `my-app` with `DB_USER`, `DB_PWD` and `DB_NAME`
+
+### Usage
+
+1. Build the migrations image inside the cluster. The tag is the highest version in `sql/`:
+
+```bash
+minikube image build -t java-app-migrations:4 12-terraform/02-projects/app/migrations
+```
+
+2. Set `migrations.version` in `app/gitops/envs/local/values/java-app.yaml` to the same tag, commit and push the branch.
+3. Give the application to Argo CD, once:
+
+```bash
+kubectl apply -f 12-terraform/02-projects/app/gitops/envs/local/java-app.yaml
+```
+
+4. Watch the release and read what Flyway did:
+
+```bash
+kubectl -n my-app get pods -w
+kubectl -n my-app logs job/java-app-db-migrate
+kubectl -n argocd get application java-app
+```
+
+5. After a failed migration on MySQL: stop the release, undo by hand what the file already changed, then remove the failed entry from the history and release a corrected file:
+
+```bash
+kubectl -n my-app run flyway-repair --rm -i --restart=Never --image=java-app-migrations:<tag> \
+  --image-pull-policy=IfNotPresent --env=FLYWAY_URL=jdbc:mysql://mysql.default:3306/my-app-db \
+  --env=FLYWAY_USER=root --env=FLYWAY_PASSWORD=<password> -- repair
+```
+
+### Testing
+
+All on Minikube, on 2026-12-28. The output is from those runs.
+
+**1. The first migration, on a database that already had a table.** `V2` adds the column `member_email`. Flyway created its history table, took the existing schema as version 1 and applied version 2. The application pod was not restarted.
+
+```
+$ kubectl -n my-app logs job/java-app-db-migrate
+Flyway OSS Edition 13.15.0 by Redgate
+...
+Database: jdbc:mysql:******** (MySQL 9.3)
+Schema history table `my-app-db`.`flyway_schema_history` does not exist yet
+Successfully validated 1 migration (execution time 00:00.035s)
+Creating Schema History table `my-app-db`.`flyway_schema_history` with baseline ...
+Successfully baselined schema with version: 1
+Current version of schema `my-app-db`: 1
+Migrating schema `my-app-db` to version "2 - add member email"
+Successfully applied 1 migration to schema `my-app-db`, now at version v2 (execution time 00:00.035s)
+```
+
+**2. The same release again.** Nothing ran a second time:
+
+```
+Successfully validated 2 migrations (execution time 00:00.046s)
+Current version of schema `my-app-db`: 2
+Schema `my-app-db` is up to date. No migration necessary.
+```
+
+**3. A migration that fails halfway.** I released two things together: two replicas instead of one, and a `V3` with two statements, the second one with a wrong column name.
+
+```sql
+ALTER TABLE team_members ADD COLUMN member_start_date DATE NULL;
+ALTER TABLE team_members ADD INDEX idx_member_email (member_emial);
+```
+
+The Job failed, Argo CD stopped, and the release did not go out. The application stayed at one replica and the old pod kept running:
+
+```
+$ kubectl -n my-app get pods
+NAME                                   READY   STATUS    RESTARTS   AGE
+java-app-db-migrate-dxvp5              0/1     Error     0          14s
+java-app-deployment-56b6f86c59-jn5kw   1/1     Running   0          48m
+
+$ kubectl -n argocd get application java-app
+NAME       SYNC STATUS   HEALTH STATUS
+java-app   OutOfSync     Healthy
+```
+
+But the database was half migrated. The first statement had been committed, the history showed version 3 as failed, and the column was there:
+
+```
++---------+--------------------------------+---------+
+| version | description                    | success |
++---------+--------------------------------+---------+
+| 1       | << Flyway Baseline >>          |       1 |
+| 2       | add member email               |       1 |
+| 3       | add start date and email index |       0 |
++---------+--------------------------------+---------+
+
+| member_email      | varchar(255) | YES  |     | NULL    |                |
+| member_start_date | date         | YES  |     | NULL    |                |
+```
+
+Argo CD retried the sync, and Flyway refused to go on:
+
+```
+ERROR: Validate failed: Migrations have failed validation
+Detected failed migration to version 3 (add start date and email index).
+Please remove any half-completed changes then run repair to fix the schema history.
+```
+
+The log of the first attempt, with MySQL's own error, was gone by then: the retry had replaced the Job.
+
+**4. Repair.** I dropped the column by hand and ran `flyway repair`, which removed the failed entry. The history was back at versions 1 and 2.
+
+```
+Successfully repaired schema history table `my-app-db`.`flyway_schema_history` (execution time 00:00.045s).
+Manual cleanup of the remaining effects of the failed migration may still be required.
+```
+
+Argo CD was still retrying the broken release at that moment, and the next attempt would have run the broken file again. The pending operation had to be stopped before it did.
+
+**5. The corrected release.** One change per file: `V3__add_start_date.sql` and `V4__add_email_index.sql`. The Job applied both, and only then did the second replica start:
+
+```
+Successfully validated 4 migrations (execution time 00:00.031s)
+Current version of schema `my-app-db`: 2
+Migrating schema `my-app-db` to version "3 - add start date"
+Migrating schema `my-app-db` to version "4 - add email index"
+Successfully applied 2 migrations to schema `my-app-db`, now at version v4 (execution time 00:00.111s)
+
+$ kubectl -n my-app get pods
+NAME                                   READY   STATUS      RESTARTS   AGE
+java-app-db-migrate-7zrm2              0/1     Completed   0          3m42s
+java-app-deployment-56b6f86c59-jn5kw   1/1     Running     0          63m
+java-app-deployment-56b6f86c59-vxg6v   1/1     Running     0          3m31s
+```
+
+**6. Rolling the application back, leaving the schema.** I set the replicas back to one in Git and pushed. The Job ran and had nothing to do, the application went back to one pod, and the schema stayed at version 4:
+
+```
+Successfully validated 4 migrations (execution time 00:00.057s)
+Current version of schema `my-app-db`: 4
+Schema `my-app-db` is up to date. No migration necessary.
+
+$ kubectl -n my-app get pods
+NAME                                   READY   STATUS      RESTARTS   AGE
+java-app-db-migrate-mlxds              0/1     Completed   0          5m21s
+java-app-deployment-56b6f86c59-jn5kw   1/1     Running     0          74m
+```
+
+The application still answered with the two columns and the index it knows nothing about:
+
+```
+$ curl -s localhost:8081/get-data
+[{"name":"Sarah","role":"Full stack developer"},{"name":"Bobby","role":"React developer"},{"name":"Ari","role":"Java developer"},{"name":"Andrea","role":"DevOps engineer"},{"name":"Bruno","role":"IT operations"}]
+```
+
+### Result
+
+On Minikube the whole path works: a migration before the release, a failed migration that stops the release while the old version keeps serving, the repair, and an application rollback that leaves the schema in place. The same pod (`java-app-deployment-56b6f86c59-jn5kw`) served through all of it, 74 minutes without a restart.
+
+Not done yet: the same on EKS, with the migrations image in ECR and the database on Amazon RDS instead of in the cluster.

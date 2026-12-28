@@ -16,6 +16,12 @@ variable "gitops_enabled" {
   default     = false
 }
 
+variable "rds_enabled" {
+  description = "Create a MySQL instance on Amazon RDS and write its user and database name into the DB secret. Only with gitops_enabled."
+  type        = bool
+  default     = false
+}
+
 variable "gitops_repo_url" {
   description = "Git repository Argo CD watches."
   type        = string
