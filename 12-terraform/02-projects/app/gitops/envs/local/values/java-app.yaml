@@ -1,5 +1,5 @@
 appName: java-app
-appReplicas: 2
+appReplicas: 1
 appContainerName: javamysqlapp
 appImage: emrearabacioglu/java-app
 appVersion: "v3"
