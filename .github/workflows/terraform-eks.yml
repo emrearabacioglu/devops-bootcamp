@@ -128,7 +128,9 @@ jobs:
           # No --model: the subscription's default model is used.
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          claude_args: --max-turns 6 --allowedTools "Read,Write"
+          # The plan text is over 2,500 lines, which Claude reads in several parts
+          # before it writes the summary: 6 turns were not enough.
+          claude_args: --max-turns 15 --allowedTools "Read,Write"
           prompt: |
             You review Terraform plans for an AWS EKS environment (VPC, EKS with a node group
             and a Fargate profile, IAM roles with Pod Identity, MySQL on EBS volumes via Helm,
