@@ -308,7 +308,7 @@ MySQL                        Minikube: Bitnami chart | EKS: Amazon RDS (terrafor
 | `app/migrations/Dockerfile` | Flyway `13.15.0` with the `sql` folder copied in, and `FLYWAY_LOCATIONS` pointing at it. |
 | `app/helm/charts/java-app/templates/db-migrate-job.yaml` | The Job, with `argocd.argoproj.io/hook: PreSync`. Only rendered when `migrations.enabled` is true. Reads the database user, password and name from the same Secret as the application. |
 | `app/helm/charts/java-app/values.yaml` | New `migrations` block: `enabled`, `image`, `version`. Off by default. |
-| `app/gitops/envs/local/` | The Argo CD Application and the values file for a local cluster. It follows the branch named in `targetRevision`, not `main`. |
+| `app/gitops/envs/local/` | The Argo CD Application and the values file for a local cluster. It follows the branch named in `targetRevision`: `main`, or a feature branch while a change is being tried (the tests below ran from `feat/schema-migrations`). |
 | `app/gitops/envs/dev/values/java-app.yaml` | On EKS: `DB_SERVER` is the RDS endpoint (`terraform output rds_endpoint`), and the `migrations` block names the image in ECR. |
 | `terraform/rds.tf` | The RDS instance (MySQL 8.4, `db.t4g.micro`, encrypted, in the private subnets), its subnet group, and a security group that lets in port 3306 from the cluster's security group only. Behind `rds_enabled`. |
 | `terraform/mysql.tf`, `terraform/gitops.tf` | With `rds_enabled` the MySQL chart is not installed, and the DB secret in Secrets Manager gets the RDS user and database name. |
@@ -361,7 +361,7 @@ On Minikube:
 minikube image build -t java-app-migrations:4 12-terraform/02-projects/app/migrations
 ```
 
-2. Set `migrations.version` in `app/gitops/envs/local/values/java-app.yaml` to the same tag, commit and push the branch.
+2. Set `migrations.version` in `app/gitops/envs/local/values/java-app.yaml` to the same tag, commit and push to the branch named in `targetRevision`.
 3. Give the application to Argo CD, once:
 
 ```bash
