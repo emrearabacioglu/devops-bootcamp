@@ -1,5 +1,5 @@
 appName: java-app
-appReplicas: 3
+appReplicas: 2
 appContainerName: javamysqlapp
 appImage: 731872836472.dkr.ecr.eu-central-1.amazonaws.com/java-app
 # Set by the app workflow (.github/workflows/java-app-gitops.yml).
@@ -15,3 +15,10 @@ configData:
 existingSecret: db-secret
 secretData: {}
 regularData: {}
+
+# Schema migrations before each release (Flyway, Argo CD PreSync hook).
+# The tag is the highest migration version in the image.
+migrations:
+  enabled: true
+  image: 731872836472.dkr.ecr.eu-central-1.amazonaws.com/java-app-migrations
+  version: "4"
