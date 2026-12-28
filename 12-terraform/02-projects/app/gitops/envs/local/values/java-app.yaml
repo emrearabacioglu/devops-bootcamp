@@ -1,0 +1,15 @@
+appName: java-app
+appReplicas: 1
+appContainerName: javamysqlapp
+appImage: emrearabacioglu/java-app
+appVersion: "v3"
+containerPort: 8080
+servicePort: 8080
+configName: db-config
+configData:
+  DB_SERVER: mysql.default
+# DB_USER, DB_PWD and DB_NAME come from the Secret db-secret, made by hand
+# in the cluster (kubectl create secret), never from this file.
+existingSecret: db-secret
+secretData: {}
+regularData: {}
