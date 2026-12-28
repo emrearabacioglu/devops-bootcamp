@@ -1,5 +1,5 @@
 appName: java-app
-appReplicas: 1
+appReplicas: 2
 appContainerName: javamysqlapp
 appImage: emrearabacioglu/java-app
 appVersion: "v3"
@@ -17,5 +17,5 @@ regularData: {}
 migrations:
   enabled: true
   image: java-app-migrations
-  version: "2"
+  version: "3"
 
