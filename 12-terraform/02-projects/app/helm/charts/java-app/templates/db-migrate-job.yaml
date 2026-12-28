@@ -1,0 +1,39 @@
+{{- if .Values.migrations.enabled }}
+# Runs the schema migrations before a release. Argo CD starts it in the
+# PreSync phase: the new version is applied only after this Job has succeeded.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Values.appName }}-db-migrate
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: flyway
+        image: "{{ .Values.migrations.image }}:{{ .Values.migrations.version }}"
+        imagePullPolicy: IfNotPresent
+        args: ["-baselineOnMigrate=true", "migrate"]
+        env:
+        - name: DB_NAME
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.existingSecret | default .Values.secretName }}
+              key: DB_NAME
+        - name: FLYWAY_URL
+          value: "jdbc:mysql://{{ .Values.configData.DB_SERVER }}:3306/$(DB_NAME)"
+        - name: FLYWAY_USER
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.existingSecret | default .Values.secretName }}
+              key: DB_USER
+        - name: FLYWAY_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.existingSecret | default .Values.secretName }}
+              key: DB_PWD
+{{- end }}

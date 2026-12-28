@@ -13,3 +13,9 @@ configData:
 existingSecret: db-secret
 secretData: {}
 regularData: {}
+
+migrations:
+  enabled: true
+  image: java-app-migrations
+  version: "2"
+
