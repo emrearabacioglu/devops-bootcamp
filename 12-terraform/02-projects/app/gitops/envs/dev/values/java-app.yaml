@@ -3,7 +3,7 @@ appReplicas: 3
 appContainerName: javamysqlapp
 appImage: 731872836472.dkr.ecr.eu-central-1.amazonaws.com/java-app
 # Set by the app workflow (.github/workflows/java-app-gitops.yml).
-appVersion: "1.3.0-1"
+appVersion: "1.4.0-2"
 containerPort: 8080
 servicePort: 8080
 configName: db-config
