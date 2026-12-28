@@ -17,5 +17,5 @@ regularData: {}
 migrations:
   enabled: true
   image: java-app-migrations
-  version: "3"
+  version: "4"
 
