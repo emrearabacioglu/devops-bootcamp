@@ -1,10 +1,12 @@
 # Monitoring and alerting for a Java app with MySQL on EKS
 
-**Technologies:** Prometheus, Alertmanager, Prometheus Operator (kube-prometheus-stack), kube-state-metrics, mysqld-exporter, Ansible (`kubernetes.core`, `community.docker`, `community.aws`), Terraform, AWS (EKS, VPC, ECR, EBS, Elastic Load Balancing), Kubernetes, Helm, ingress-nginx, Bitnami MySQL chart, Docker, Gradle, Java (Spring Boot), Slack, Gmail SMTP
+**Technologies:** Prometheus, Alertmanager, Prometheus Operator (kube-prometheus-stack), kube-state-metrics, mysqld-exporter, Ansible (`kubernetes.core`, `community.docker`, `community.aws`), Terraform, AWS (EKS, VPC, ECR, EBS, Elastic Load Balancing), Kubernetes, Helm, ingress-nginx, Bitnami MySQL chart, Docker, Gradle, Java (Spring Boot), Slack, Gmail SMTP, Python, MCP (Python SDK), Claude Code
 
 A Java web app with a replicated MySQL behind an NGINX ingress on EKS, monitored with Prometheus. Prometheus scrapes the ingress controller, MySQL and the app itself, and five alert rules watch them: too many 4xx responses, MySQL down, too many MySQL connections, too many requests to the app, and StatefulSet replicas not ready. Alertmanager sends the app and database alerts to the developers' Slack channel and the ingress and Kubernetes alerts to the Kubernetes admin's email.
 
 Terraform creates the cluster. Ansible does the rest: one playbook builds the app image and pushes it to ECR, another installs the monitoring stack, the alert rules, the Alertmanager config and the app, and a third removes everything again.
+
+An MCP server in Python lets Claude read the open alerts and the rules behind them. I ask "What is broken in the cluster?", and Claude answers from what Prometheus and Alertmanager know. It is read-only by design.
 
 ## How it works
 
@@ -40,6 +42,13 @@ kube-state-metrics  :8080 ─┘                                                
                                                                                     └ anything else   → null
 ```
 
+Asking Claude about the alerts:
+
+```
+question ──> Claude Code ──> MCP server ─┬ open_alerts ──> Alertmanager :9093   which alerts are open, since when
+                                         └ alert_rule  ──> Prometheus   :9090   what the rule checks, the values it sees now
+```
+
 | File | What it does |
 |---|---|
 | `terraform/` | VPC and EKS cluster: managed add-ons, EBS CSI driver with Pod Identity and a default StorageClass, node group of 3 `t3.medium` nodes. |
@@ -55,6 +64,8 @@ kube-state-metrics  :8080 ─┘                                                
 | `k8s/db-secret.yaml`, `k8s/db-config-chart.yaml` | DB credentials (also the keys the MySQL chart expects) and the connection settings (`DB_SERVER: mysql-primary`). |
 | `k8s/alert-rules.yaml` | `PrometheusRule` with the five alert rules below. |
 | `k8s/alertmanager-config.yaml` | `AlertmanagerConfig` with the Slack and email receivers and the routes by `team` label. |
+| `mcp-server/server.py` | The MCP server with two tools: `open_alerts` asks Alertmanager for the open alerts, `alert_rule` asks Prometheus for the expression, duration and current values of one rule. |
+| `.mcp.json` | Tells Claude Code how to start the MCP server when it is opened in this folder. |
 
 ### Alert rules
 
@@ -78,6 +89,9 @@ kube-state-metrics  :8080 ─┘                                                
 - **`namespace: monitoring` on every rule.** The Operator adds a `namespace="monitoring"` matcher to all routes of an `AlertmanagerConfig` in the `monitoring` namespace. The rules set this label so their alerts match.
 - **No secrets in the repository.** The Slack webhook URL and the Gmail App Password are read from environment variables when the playbook runs and stored only in the `alertmanager-credentials` Secret in the cluster. The task has `no_log: true`, so Ansible doesn't print them. The `AlertmanagerConfig` refers to the Secret by name and key.
 - **Resolved notifications.** `sendResolved: true` sends a second message when an alert stops firing.
+- **Claude reads, it changes nothing.** The MCP server has two tools and both only send GET requests. No tool silences an alert or touches the cluster, so the engineer decides and acts.
+- **The rule, not only the alert.** `MysqlDown` has two causes in one expression. With the rule and its current value, Claude can tell whether MySQL answers "down" or sends no metrics at all, and that decides where to look next.
+- **Only real alerts in the list.** The chart's `Watchdog` alert is always on to show that alerting works. `open_alerts` leaves it out, so an empty list means that nothing is open.
 - **Destroy cleans up what Terraform doesn't know.** The load balancer of ingress-nginx and the EBS volumes of the MySQL PVCs are created by Kubernetes, not by Terraform. They are deleted first, with a pause for AWS to finish, so `terraform destroy` can remove the VPC. The monitoring stack creates neither, so it goes with the cluster.
 
 ## Requirements
@@ -87,6 +101,7 @@ kube-state-metrics  :8080 ─┘                                                
 - AWS credentials with permissions for EC2, EKS, IAM, ECR and Elastic Load Balancing
 - A Slack Incoming Webhook URL for the developers' channel
 - A Gmail account with 2-step verification and an App Password. The email addresses are set in `k8s/alertmanager-config.yaml`.
+- Python 3.10 or later and Claude Code for the MCP server
 
 ## Usage
 
@@ -116,6 +131,14 @@ kubectl port-forward svc/prometheus-kube-prometheus-prometheus 9090:9090 -n moni
 kubectl port-forward svc/prometheus-kube-prometheus-alertmanager 9093:9093 -n monitoring    # http://localhost:9093
 ```
 
+The MCP server uses the same two port-forwards. Claude Code starts it from `.mcp.json` and asks once for approval:
+
+```bash
+python3 -m venv mcp-server/.venv
+mcp-server/.venv/bin/pip install -r mcp-server/requirements.txt
+claude "What is broken in the cluster?"
+```
+
 ## Testing
 
 Two alerts were triggered on purpose, one for each channel:
@@ -129,6 +152,13 @@ while true; do curl -s -o /dev/null http://<load-balancer-dns>/get-data; done
 ```
 
 Each loop ran until the alert was `Firing` in Prometheus and the notification arrived, then it was stopped with `Ctrl+C` to get the resolved notification.
+
+For the MCP server I installed the same charts and manifests on Minikube, stopped MySQL and asked Claude what is broken:
+
+```bash
+kubectl scale statefulset mysql-primary mysql-secondary --replicas=0    # MysqlDown
+kubectl scale statefulset mysql-primary mysql-secondary --replicas=1    # resolved
+```
 
 ## Result
 
@@ -148,5 +178,9 @@ Each loop ran until the alert was `Firing` in Prometheus and the notification ar
 - `AppTooManyRequests` fired with the `developers` label and arrived in Slack, followed by the resolved message 5 minutes later.
 
   ![Slack firing and resolved](./images/slack-firing-resolved.png)
+
+- With MySQL stopped, `MysqlDown` fired and Claude found it with two calls to the MCP server. From the rule and its value it saw that the `mysql_up` metric was missing altogether, and named the command to check next. The output confirmed it: the `ServiceMonitor` was there, the MySQL pods were gone.
+
+  ![Claude finds MysqlDown through the MCP server](./images/claude-mysql-down.png)
 
 - Destroy finished with `failed=0`. Afterwards the account had 0 EKS clusters, 0 Classic load balancers, 0 ALB/NLB load balancers and 0 unattached EBS volumes in `eu-central-1`.

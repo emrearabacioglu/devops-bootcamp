@@ -41,7 +41,7 @@ The larger projects, check README:
 | [Jenkins as a Docker container on EC2](./15-ansible/02-projects/05-setup-jenkins-container) | The same server with Jenkins in a custom container that builds with the host's Docker. | Ansible, Docker, Jenkins, EC2 |
 | [Java web app and MySQL on AWS, managed from a dedicated Ansible control node](./15-ansible/02-projects/06-webserver-database-confg) | A VPC with public and private subnets, a web server and a database server, all configured from an Ansible control node inside AWS. | Ansible, VPC, EC2, IAM, MySQL |
 | [Java app with MySQL on EKS, deployed and migrated with Ansible](./15-ansible/02-projects/07-ansible-on-k8s) | Ansible builds the app image, deploys it to EKS with an ingress, then replaces the single MySQL with a replicated Helm chart while the app keeps running. | Ansible, Terraform, EKS, Helm, ingress-nginx |
-| [Monitoring and alerting for a Java app with MySQL on EKS](./16-prometheus/02-projects) | Prometheus scrapes the ingress, MySQL and the app, five alert rules watch them, and Alertmanager routes the alerts to Slack or email. | Prometheus, Alertmanager, Ansible, EKS |
+| [Monitoring and alerting for a Java app with MySQL on EKS](./16-prometheus/02-projects) | Prometheus scrapes the ingress, MySQL and the app, five alert rules watch them, and Alertmanager routes the alerts to Slack or email. A read-only MCP server in Python lets Claude read the open alerts and find what is broken. | Prometheus, Alertmanager, Ansible, EKS, Python, MCP |
 
 ## Modules
 
